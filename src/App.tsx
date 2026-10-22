@@ -5,6 +5,7 @@ import { Car } from "./sim/Car";
 import { type Point, Track, TrackState } from "./sim/Track";
 import { TrainingManager, type TrainingStatus } from "./ai/TrainingManager";
 import { defaultTrainingSettings, type TrainingSettings } from "./ai/types";
+import { PRESET_TRACKS } from "./sim/presetTracks";
 import "./App.css";
 
 const editorCloseDistance = 36;
@@ -34,8 +35,11 @@ const saveTrack = (points: readonly Point[]): void => {
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const editorCanvasRef = useRef<HTMLCanvasElement>(null);
-  const [savedTrack] = useState<Point[] | undefined>(loadSavedTrack);
-  const editorOpenRef = useRef(savedTrack === undefined);
+  const [savedTrack] = useState<Point[] | undefined>(() => {
+    const loaded = loadSavedTrack();
+    return loaded ?? PRESET_TRACKS[0].getPoints();
+  });
+  const editorOpenRef = useRef(false);
   const editorPointsRef = useRef<Point[]>([]);
   const carRef = useRef<Car | null>(null);
   const acceptTrackRef = useRef<(points: readonly Point[]) => void>(() => {});
@@ -51,7 +55,7 @@ function App() {
     reset: () => {},
     settings: () => {},
   });
-  const [isEditorOpen, setIsEditorOpen] = useState(savedTrack === undefined);
+  const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [editorPoints, setEditorPoints] = useState<Point[]>([]);
   const [editorMessage, setEditorMessage] = useState(editorPrompt);
   const [aiMode, setAiMode] = useState(false);
@@ -181,7 +185,7 @@ function App() {
         context.translate(width / 2 - camera.x, height / 2 - camera.y);
       }
       track.draw(context);
-      if (aiModeRef.current) training.draw(context);
+      if (aiModeRef.current) training.draw(context, track);
       if (aiModeRef.current) context.restore();
       context.fillStyle = "#e2e8f0";
       context.font = "16px system-ui";
@@ -357,7 +361,18 @@ function App() {
   return (
     <main className="game-shell">
       <canvas ref={canvasRef} className="game-canvas" aria-label="Car simulation" />
-      <button className="new-track-button" type="button" onClick={openEditor}>New Track</button>
+      <div className="track-toolbar" role="toolbar" aria-label="Track selection">
+        {PRESET_TRACKS.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            onClick={() => acceptTrackRef.current(preset.getPoints())}
+          >
+            {preset.name}
+          </button>
+        ))}
+        <button type="button" onClick={openEditor}>✏ Draw Track</button>
+      </div>
       <section className="ai-controls" aria-label="AI driver controls">
         <button type="button" onClick={() => setAiControlMode(!aiMode)}>
           {aiMode ? "AI Mode" : "Human Mode"}
@@ -372,10 +387,9 @@ function App() {
           {trainingStatus && <p>
             Gen {trainingStatus.generation} · {trainingStatus.alive}/{trainingStatus.population} alive<br />
             Best {Math.round(trainingStatus.generationBest)} · All-time {Math.round(trainingStatus.bestEver)}<br />
-            Current best {formatAiTime(trainingStatus.generationBestLapSeconds)} · Record {formatAiTime(trainingStatus.bestLapSeconds)}
-            <br />Δ vs record {formatAiDelta(trainingStatus.generationBestDeltaSeconds)}
-            <br />Leader record misses {trainingStatus.leaderRecordMisses}/3
-            {trainingStatus.alive < trainingStatus.population * 0.25 && <><br />Survivor laps {trainingStatus.lowPopulationLaps}/2</>}
+            Lap {formatAiTime(trainingStatus.leaderLastLapSeconds ?? (trainingStatus.leaderLapSeconds > 0 ? trainingStatus.leaderLapSeconds : undefined))} · Record {formatAiTime(trainingStatus.bestLapSeconds)}<br />
+            Δ vs record {formatAiDelta(trainingStatus.leaderDeltaVsRecord ?? trainingStatus.generationBestDeltaSeconds)}<br />
+            No delta reduction {trainingStatus.stagnantLaps}/3
           </p>}
         </>}
       </section>
@@ -390,7 +404,7 @@ function App() {
               ["mutationStrength", "Mutation strength", 0.01, 2, 0.01],
               ["crossoverRate", "Crossover rate", 0, 1, 0.01],
               ["simulationSpeed", "Simulation speed", 0.25, 4, 0.25],
-              ["sensorRange", "Sensor range", 40, 500, 10],
+              ["sensorRange", "Sensor range", 40, 600, 10],
               ["progressReward", "Progress reward", 0.01, 20, 0.1],
               ["lapReward", "Lap reward", 10, 10000, 10],
               ["crashPenalty", "Crash penalty", 0, 1000, 5],

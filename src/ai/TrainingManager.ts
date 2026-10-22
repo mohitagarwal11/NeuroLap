@@ -7,11 +7,19 @@ import {
   type TrainingSettings,
 } from "./types";
 
-const storageKey = "neurolap-ai-v1";
-const sensorAngles = [-0.8, -0.35, 0, 0.35, 0.8];
+const storageKey = "neurolap-ai-v2";
+const sensorAngles = [
+  -Math.PI / 2,
+  -Math.PI / 3,
+  -Math.PI / 6,
+  0,
+  Math.PI / 6,
+  Math.PI / 3,
+  Math.PI / 2,
+];
 const stalledGenerationSeconds = 6;
 const meaningfulProgress = 0.5;
-const leaderRecordMissLimit = 3;
+const stagnantLapLimit = 3;
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.max(min, Math.min(max, value));
@@ -41,12 +49,12 @@ export type TrainingStatus = {
   completedLaps: number;
   generationBestLapSeconds: number | undefined;
   bestLapSeconds: number | undefined;
-  lowPopulationLaps: number;
   leaderLapSeconds: number;
-  leaderRecordMisses: number;
+  stagnantLaps: number;
   leaderLastLapSeconds: number | undefined;
   leaderLapDeltaSeconds: number | undefined;
   generationBestDeltaSeconds: number | undefined;
+  leaderDeltaVsRecord: number | undefined;
   running: boolean;
 };
 
@@ -68,17 +76,18 @@ export class TrainingManager {
   bestLapSeconds: number | undefined;
   private generationBestDeltaSeconds: number | undefined;
   private pendingSettings: TrainingSettings | undefined;
-  private lowPopulationLaps = 0;
-  private lowPopulationPhase = false;
   private bestGenerationProgress = 0;
   private stalledSeconds = 0;
-  private leaderRecordMisses = 0;
+  private stagnantLaps = 0;
+  private lastLeaderDeltaVsRecord: number | undefined;
   private bestLapAgent: TrainingAgent | undefined;
 
   constructor(settings = defaultTrainingSettings) {
     const saved = TrainingManager.load();
     this.settings = { ...defaultTrainingSettings, ...settings };
-    this.bestBrain = saved?.brain ? NeuralNetwork.fromJSON(saved.brain) : undefined;
+    this.bestBrain = saved?.brain
+      ? NeuralNetwork.fromJSON(saved.brain)
+      : undefined;
   }
 
   start(track: Track, carWidth: number): void {
@@ -101,11 +110,10 @@ export class TrainingManager {
     this.agents.length = 0;
     this.generation = 0;
     this.completedLaps = 0;
-    this.lowPopulationLaps = 0;
-    this.lowPopulationPhase = false;
     this.bestGenerationProgress = 0;
     this.stalledSeconds = 0;
-    this.leaderRecordMisses = 0;
+    this.stagnantLaps = 0;
+    this.lastLeaderDeltaVsRecord = undefined;
     this.pendingSettings = undefined;
     if (resetSettings) this.settings = { ...defaultTrainingSettings };
     if (clearSaved) {
@@ -113,7 +121,11 @@ export class TrainingManager {
       this.bestEverReward = Number.NEGATIVE_INFINITY;
       this.bestLapSeconds = undefined;
       this.generationBestDeltaSeconds = undefined;
-      try { localStorage.removeItem(storageKey); } catch { /* storage is optional */ }
+      try {
+        localStorage.removeItem(storageKey);
+      } catch {
+        /* storage is optional */
+      }
     }
     if (resetLapRecord) {
       this.bestLapSeconds = undefined;
@@ -138,22 +150,37 @@ export class TrainingManager {
     let newLapRecord = false;
     for (const agent of this.agents) {
       if (!agent.active) continue;
-      const controls = agent.brain.decide(this.observe(track, agent));
+      const observation = this.observe(track, agent);
+      const controls = agent.brain.decide(observation);
       agent.car.steer = clamp(controls.steer, -1, 1);
       agent.car.throttle = clamp(controls.throttle, -1, 1);
       agent.car.update(dt);
-      if (this.score(track, agent, dt)) newLapRecord = true;
+      if (this.score(track, agent, observation, dt)) newLapRecord = true;
     }
-    const leader = this.leader();
+    const leader = this.focusAgent() ?? this.leader();
     if (newLapRecord) {
-      // A record can be set by a car other than the current reward leader.
-      // It still proves the generation is improving, so restart the counter.
-      this.leaderRecordMisses = 0;
-    } else if (leader?.lapJustCompleted) {
-      this.leaderRecordMisses = leader.lastLapWasRecord
-        ? 0
-        : this.leaderRecordMisses + 1;
-      if (this.leaderRecordMisses >= leaderRecordMissLimit) {
+      // An all-time record resets the stagnation counter.
+      this.stagnantLaps = 0;
+      this.lastLeaderDeltaVsRecord = 0;
+    } else if (leader?.lapJustCompleted && leader.lastLapSeconds !== undefined) {
+      const record = this.bestLapSeconds;
+      const currentDeltaVsRecord =
+        record !== undefined ? leader.lastLapSeconds - record : 0;
+
+      // Delta vs record reduced if gap to record decreased vs previous run
+      const deltaReduced =
+        this.lastLeaderDeltaVsRecord === undefined ||
+        currentDeltaVsRecord < this.lastLeaderDeltaVsRecord - 0.01;
+
+      this.lastLeaderDeltaVsRecord = currentDeltaVsRecord;
+
+      if (deltaReduced) {
+        this.stagnantLaps = 0;
+      } else {
+        this.stagnantLaps += 1;
+      }
+
+      if (this.stagnantLaps >= stagnantLapLimit) {
         this.evolve(track);
         return;
       }
@@ -177,15 +204,18 @@ export class TrainingManager {
         return;
       }
     }
-    if (survivors.length < this.agents.length * 0.25) {
-      this.lowPopulationPhase = true;
-      if (this.lowPopulationLaps >= 2) this.evolve(track, survivors);
-    }
   }
 
   status(): TrainingStatus {
-    const generationBest = this.agents.reduce((best, agent) => Math.max(best, agent.reward), Number.NEGATIVE_INFINITY);
-    const leader = this.leader();
+    const generationBest = this.agents.reduce(
+      (best, agent) => Math.max(best, agent.reward),
+      Number.NEGATIVE_INFINITY,
+    );
+    const leader = this.focusAgent() ?? this.leader();
+    const leaderDeltaVsRecord =
+      leader?.lastLapSeconds !== undefined && this.bestLapSeconds !== undefined
+        ? leader.lastLapSeconds - this.bestLapSeconds
+        : undefined;
     return {
       generation: this.generation,
       alive: this.agents.filter((agent) => agent.active).length,
@@ -195,21 +225,25 @@ export class TrainingManager {
       completedLaps: this.completedLaps,
       generationBestLapSeconds: this.generationBestLapSeconds,
       bestLapSeconds: this.bestLapSeconds,
-      lowPopulationLaps: this.lowPopulationLaps,
       leaderLapSeconds: leader?.lapSeconds ?? 0,
-      leaderRecordMisses: this.leaderRecordMisses,
+      stagnantLaps: this.stagnantLaps,
       leaderLastLapSeconds: leader?.lastLapSeconds,
       leaderLapDeltaSeconds:
-        leader?.lastLapSeconds !== undefined && leader.previousLapSeconds !== undefined
+        leader?.lastLapSeconds !== undefined &&
+        leader.previousLapSeconds !== undefined
           ? leader.lastLapSeconds - leader.previousLapSeconds
           : undefined,
       generationBestDeltaSeconds: this.generationBestDeltaSeconds,
+      leaderDeltaVsRecord,
       running: this.running,
     };
   }
 
   leader(): TrainingAgent | undefined {
-    return this.agents.reduce<TrainingAgent | undefined>((best, agent) => !best || agent.reward > best.reward ? agent : best, undefined);
+    return this.agents.reduce<TrainingAgent | undefined>(
+      (best, agent) => (!best || agent.reward > best.reward ? agent : best),
+      undefined,
+    );
   }
 
   /** Prefer the active car that owns the current track record for the camera. */
@@ -217,16 +251,49 @@ export class TrainingManager {
     return this.bestLapAgent?.active ? this.bestLapAgent : this.leader();
   }
 
-  draw(context: CanvasRenderingContext2D): void {
+  draw(context: CanvasRenderingContext2D, track?: Track): void {
     const leader = this.focusAgent();
     for (const agent of this.agents) {
       if (!agent.active) continue;
       agent.car.draw(context);
       if (agent === leader) {
+        if (track) {
+          context.save();
+          context.lineWidth = 1;
+          for (let index = 0; index < sensorAngles.length; index += 1) {
+            const angle = agent.car.angle + sensorAngles[index];
+            const distance = track.raycast(
+              agent.car,
+              angle,
+              this.settings.sensorRange,
+            );
+            const ratio = distance / this.settings.sensorRange;
+            context.strokeStyle =
+              ratio < 0.2
+                ? "rgba(239, 68, 68, 0.7)"
+                : ratio < 0.5
+                  ? "rgba(234, 179, 8, 0.5)"
+                  : "rgba(74, 222, 128, 0.35)";
+            context.beginPath();
+            context.moveTo(agent.car.x, agent.car.y);
+            context.lineTo(
+              agent.car.x + Math.cos(angle) * distance,
+              agent.car.y + Math.sin(angle) * distance,
+            );
+            context.stroke();
+          }
+          context.restore();
+        }
         context.strokeStyle = "#facc15";
         context.lineWidth = 2;
         context.beginPath();
-        context.arc(agent.car.x, agent.car.y, agent.car.length * 0.7, 0, Math.PI * 2);
+        context.arc(
+          agent.car.x,
+          agent.car.y,
+          agent.car.length * 0.7,
+          0,
+          Math.PI * 2,
+        );
         context.stroke();
       }
     }
@@ -234,16 +301,28 @@ export class TrainingManager {
 
   private observe(track: Track, agent: TrainingAgent): AiObservation {
     const { car } = agent;
+    const sensors = sensorAngles.map(
+      (offset) =>
+        track.raycast(car, car.angle + offset, this.settings.sensorRange) /
+        this.settings.sensorRange,
+    );
+    const leftClearance = (sensors[0] + sensors[1] + sensors[2]) / 3;
+    const rightClearance = (sensors[4] + sensors[5] + sensors[6]) / 3;
     return {
-      sensors: sensorAngles.map((offset) => track.raycast(car, car.angle + offset, this.settings.sensorRange) / this.settings.sensorRange),
+      sensors,
       speed: car.speed,
       slipAngle: car.slipAngle,
       steer: car.steer,
-      progress: clamp(agent.totalProgress / Math.max(track.length, 1), -1, 1),
+      clearanceBalance: clamp(rightClearance - leftClearance, -1, 1),
     };
   }
 
-  private score(track: Track, agent: TrainingAgent, dt: number): boolean {
+  private score(
+    track: Track,
+    agent: TrainingAgent,
+    observation: AiObservation,
+    dt: number,
+  ): boolean {
     agent.lapJustCompleted = false;
     agent.lastLapWasRecord = false;
     const progress = track.progressAt(agent.car);
@@ -253,7 +332,18 @@ export class TrainingManager {
     agent.lastProgress = progress;
     agent.totalProgress += change;
     agent.lapSeconds += dt;
-    agent.reward += Math.max(0, change) * this.settings.progressReward;
+
+    if (change > 0) {
+      const minSensor = Math.min(...observation.sensors);
+      // Encourage maintaining safety margin from track borders:
+      const wallMarginMultiplier =
+        minSensor < 0.12 ? 0.35 : minSensor < 0.22 ? 0.75 : 1.0;
+      agent.reward +=
+        change * this.settings.progressReward * wallMarginMultiplier;
+    } else if (change < -0.2) {
+      // Mild penalty for driving backwards
+      agent.reward += change * this.settings.progressReward * 0.5;
+    }
 
     let setLapRecord = false;
     if (agent.totalProgress - agent.lapStartProgress >= track.length * 0.95) {
@@ -273,10 +363,13 @@ export class TrainingManager {
           recordBeforeLap === undefined
             ? undefined
             : agent.lapSeconds - recordBeforeLap;
+        this.stagnantLaps = 0;
       }
       agent.lapStartProgress += track.length;
-      if (this.lowPopulationPhase) this.lowPopulationLaps += 1;
-      if (this.bestLapSeconds === undefined || agent.lapSeconds < this.bestLapSeconds) {
+      if (
+        this.bestLapSeconds === undefined ||
+        agent.lapSeconds < this.bestLapSeconds
+      ) {
         agent.lastLapWasRecord = true;
         setLapRecord = true;
         this.bestLapSeconds = agent.lapSeconds;
@@ -295,7 +388,9 @@ export class TrainingManager {
   }
 
   private evolve(track: Track, candidates = this.agents): void {
-    const ranked = [...candidates].sort((first, second) => second.reward - first.reward);
+    const ranked = [...candidates].sort(
+      (first, second) => second.reward - first.reward,
+    );
     const champion = ranked[0];
     if (champion && champion.reward > this.bestEverReward) {
       this.bestEverReward = champion.reward;
@@ -307,11 +402,16 @@ export class TrainingManager {
       this.save();
     }
     const size = this.settings.populationSize;
-    const eliteCount = Math.max(1, Math.round(size * this.settings.elitePercent));
+    const eliteCount = Math.max(
+      1,
+      Math.round(size * this.settings.elitePercent),
+    );
     const parents = ranked.slice(0, eliteCount);
     // The record-holder is always copied unchanged. Reward-ranked elites then
     // fill the remaining protected slots and provide crossover parents.
-    const brains: NeuralNetwork[] = this.bestBrain ? [this.bestBrain.clone()] : [];
+    const brains: NeuralNetwork[] = this.bestBrain
+      ? [this.bestBrain.clone()]
+      : [];
     for (const parent of parents) {
       if (brains.length >= eliteCount) break;
       brains.push(parent.brain.clone());
@@ -319,28 +419,49 @@ export class TrainingManager {
     while (brains.length < size) {
       const first = parents[Math.floor(Math.random() * parents.length)].brain;
       const second = parents[Math.floor(Math.random() * parents.length)].brain;
-      const child = Math.random() < this.settings.crossoverRate ? first.crossover(second) : first.clone();
-      brains.push(child.mutate(this.settings.mutationRate, this.settings.mutationStrength));
+      const child =
+        Math.random() < this.settings.crossoverRate
+          ? first.crossover(second)
+          : first.clone();
+      brains.push(
+        child.mutate(
+          this.settings.mutationRate,
+          this.settings.mutationStrength,
+        ),
+      );
     }
     this.createGeneration(track, ranked[0]?.car.width ?? 16, brains);
   }
 
-  private createGeneration(track: Track, carWidth: number, suppliedBrains?: readonly NeuralNetwork[]): void {
+  private createGeneration(
+    track: Track,
+    carWidth: number,
+    suppliedBrains?: readonly NeuralNetwork[],
+  ): void {
     const start = track.startPoint;
     if (!start) return;
     this.agents.length = 0;
     this.generation += 1;
-    this.lowPopulationLaps = 0;
-    this.lowPopulationPhase = false;
     this.generationBestLapSeconds = undefined;
     this.generationBestDeltaSeconds = undefined;
     this.bestGenerationProgress = 0;
     this.stalledSeconds = 0;
-    this.leaderRecordMisses = 0;
+    this.stagnantLaps = 0;
+    this.lastLeaderDeltaVsRecord = undefined;
     this.bestLapAgent = undefined;
-    const brains = suppliedBrains ?? Array.from({ length: this.settings.populationSize }, (_, index) =>
-      index === 0 && this.bestBrain ? this.bestBrain.clone() : new NeuralNetwork(),
-    );
+    const brains =
+      suppliedBrains ??
+      Array.from({ length: this.settings.populationSize }, (_, index) => {
+        if (!this.bestBrain) return new NeuralNetwork();
+        if (index === 0) return this.bestBrain.clone();
+        if (index < this.settings.populationSize * 0.8) {
+          return this.bestBrain.mutate(
+            this.settings.mutationRate,
+            this.settings.mutationStrength,
+          );
+        }
+        return new NeuralNetwork();
+      });
     const startProgress = track.progressAt(start);
     for (const brain of brains) {
       const car = new Car(start.x, start.y, carWidth);
@@ -365,9 +486,17 @@ export class TrainingManager {
 
   private save(): void {
     try {
-      if (this.bestBrain) localStorage.setItem(storageKey, JSON.stringify({ brain: this.bestBrain.toJSON() } satisfies SavedTraining));
+      if (this.bestBrain)
+        localStorage.setItem(
+          storageKey,
+          JSON.stringify({
+            brain: this.bestBrain.toJSON(),
+          } satisfies SavedTraining),
+        );
       else localStorage.removeItem(storageKey);
-    } catch { /* storage is optional */ }
+    } catch {
+      /* storage is optional */
+    }
   }
 
   private static load(): SavedTraining | undefined {
@@ -375,23 +504,34 @@ export class TrainingManager {
       const raw = localStorage.getItem(storageKey);
       if (!raw) return undefined;
       const parsed = JSON.parse(raw) as Partial<SavedTraining>;
-      if (!parsed.brain || !NeuralNetwork.fromJSON(parsed.brain)) return undefined;
+      if (!parsed.brain || !NeuralNetwork.fromJSON(parsed.brain))
+        return undefined;
       return { brain: parsed.brain as number[][] };
-    } catch { return undefined; }
+    } catch {
+      return undefined;
+    }
   }
 
-  private static sanitizeSettings(settings: TrainingSettings): TrainingSettings {
+  private static sanitizeSettings(
+    settings: TrainingSettings,
+  ): TrainingSettings {
     return {
-      populationSize: Math.round(clamp(Number(settings.populationSize) || 50, 5, 100)),
+      populationSize: Math.round(
+        clamp(Number(settings.populationSize) || 50, 5, 100),
+      ),
       elitePercent: clamp(Number(settings.elitePercent) || 0.1, 0.02, 0.5),
       mutationRate: clamp(Number(settings.mutationRate) || 0.12, 0, 1),
-      mutationStrength: clamp(Number(settings.mutationStrength) || 0.35, 0.01, 2),
+      mutationStrength: clamp(
+        Number(settings.mutationStrength) || 0.35,
+        0.01,
+        2,
+      ),
       crossoverRate: clamp(Number(settings.crossoverRate) || 0.5, 0, 1),
-      simulationSpeed: clamp(Number(settings.simulationSpeed) || 1, 0.25, 4),
-      sensorRange: clamp(Number(settings.sensorRange) || 180, 40, 500),
+      simulationSpeed: clamp(Number(settings.simulationSpeed) || 1, 0.25, 6),
+      sensorRange: clamp(Number(settings.sensorRange) || 280, 40, 600),
       progressReward: clamp(Number(settings.progressReward) || 1, 0.01, 20),
       lapReward: clamp(Number(settings.lapReward) || 1000, 10, 10_000),
-      crashPenalty: clamp(Number(settings.crashPenalty) || 30, 0, 1_000),
+      crashPenalty: clamp(Number(settings.crashPenalty) || 50, 0, 1_000),
     };
   }
 }

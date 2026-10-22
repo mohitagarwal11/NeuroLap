@@ -12,6 +12,7 @@
 }
 
 .new-track-button,
+.track-toolbar button,
 .track-editor-actions button,
 .ai-controls button {
   border: 1px solid #475569;
@@ -20,6 +21,24 @@
   color: #f8fafc;
   font: inherit;
   cursor: pointer;
+}
+
+.track-toolbar {
+  position: absolute;
+  z-index: 1;
+  top: 1rem;
+  right: 1rem;
+  display: flex;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.track-toolbar button {
+  padding: 0.5rem 0.75rem;
+  font-size: 0.85rem;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 0.25);
+  transition: background 0.15s ease, border-color 0.15s ease;
 }
 
 .new-track-button {
@@ -32,9 +51,11 @@
 }
 
 .new-track-button:hover,
+.track-toolbar button:hover,
 .track-editor-actions button:hover,
 .ai-controls button:hover {
   background: #334155;
+  border-color: #64748b;
 }
 
 .ai-controls {

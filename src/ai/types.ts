@@ -8,7 +8,7 @@ export type AiObservation = {
   speed: number;
   slipAngle: number;
   steer: number;
-  progress: number;
+  clearanceBalance: number;
 };
 
 export interface AiDriver {
@@ -35,8 +35,8 @@ export const defaultTrainingSettings: TrainingSettings = {
   mutationStrength: 0.35,
   crossoverRate: 0.5,
   simulationSpeed: 1,
-  sensorRange: 180,
+  sensorRange: 280,
   progressReward: 1,
   lapReward: 1_000,
-  crashPenalty: 30,
+  crashPenalty: 50,
 };
