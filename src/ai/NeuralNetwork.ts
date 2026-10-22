@@ -9,10 +9,10 @@ const gaussian = (): number => {
   return Math.sqrt(-2 * Math.log(first)) * Math.cos(2 * Math.PI * second);
 };
 
-/** A deliberately small brain: 9 inputs, 10 hidden neurons, 2 controls. */
+/** Compact reactive brain: 11 inputs, 16 hidden neurons, 2 controls. */
 export class NeuralNetwork implements AiDriver {
-  static readonly inputCount = 9;
-  static readonly hiddenCount = 10;
+  static readonly inputCount = 11;
+  static readonly hiddenCount = 16;
   private readonly inputHidden: number[];
   private readonly hiddenBias: number[];
   private readonly hiddenOutput: number[];
@@ -32,11 +32,11 @@ export class NeuralNetwork implements AiDriver {
 
   decide(observation: AiObservation): AiControls {
     const input = [
-      ...observation.sensors.slice(0, 5),
+      ...observation.sensors.slice(0, 7),
       clamp(observation.speed / 45, -1, 1),
       clamp(observation.slipAngle / Math.PI, -1, 1),
       clamp(observation.steer, -1, 1),
-      clamp(observation.progress, -1, 1),
+      clamp(observation.clearanceBalance, -1, 1),
     ];
     while (input.length < NeuralNetwork.inputCount) input.push(0);
     const hidden = Array.from({ length: NeuralNetwork.hiddenCount }, (_, row) => {
@@ -77,7 +77,13 @@ export class NeuralNetwork implements AiDriver {
   static fromJSON(value: unknown): NeuralNetwork | undefined {
     if (!Array.isArray(value) || value.length !== 4 || !value.every((row) => Array.isArray(row) && row.every((weight) => typeof weight === "number" && Number.isFinite(weight)))) return undefined;
     const [inputHidden, hiddenBias, hiddenOutput, outputBias] = value as number[][];
-    if (inputHidden.length !== 90 || hiddenBias.length !== 10 || hiddenOutput.length !== 20 || outputBias.length !== 2) return undefined;
+    if (
+      inputHidden.length !== NeuralNetwork.inputCount * NeuralNetwork.hiddenCount ||
+      hiddenBias.length !== NeuralNetwork.hiddenCount ||
+      hiddenOutput.length !== NeuralNetwork.hiddenCount * 2 ||
+      outputBias.length !== 2
+    )
+      return undefined;
     return new NeuralNetwork(inputHidden, hiddenBias, hiddenOutput, outputBias);
   }
 
