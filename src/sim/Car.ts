@@ -1,11 +1,13 @@
 const PIXELS_PER_METER = 8;
-const GRAVITY = 9.81;
-const AIR_DENSITY = 1.225;
-const SUBSTEPS = 6;
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.max(min, Math.min(max, value));
 
+/**
+ * Kinematic bicycle model. No tire slip, no weight transfer, no spin-outs.
+ * Inputs: throttle in [-1, 1], steer in [-1, 1] (+1 = right on screen).
+ * Speed is in m/s internally; position is in pixels.
+ */
 export class Car {
   x: number;
   y: number;
@@ -15,59 +17,27 @@ export class Car {
 
   throttle = 0;
   steer = 0;
-  surfaceGrip = 1;
+  surfaceGrip = 1; // 1 = asphalt, lower = slower and less steering (grass etc.)
+  allowReverse = false; // keep false for NN training
 
-  private vx = 0;
-  private vy = 0;
-  private yawRate = 0;
-  private loadAccel = 0;
-  private appliedThrottle = 0;
+  private v = 0; // signed forward speed (m/s)
   private appliedSteer = 0;
 
-  readonly mass = 800;
-  readonly inertia = 1100;
-  readonly cgToFront = 1.8;
-  readonly cgToRear = 1.8;
-  readonly cgHeight = 0.3;
-
-  // Rear-wheel drive
-  readonly enginePower = 220_000;
-  readonly maxEngineForce = 9000;
-  readonly reverseForce = 3000;
+  readonly wheelbase = 3.6;
+  readonly topSpeed = 80; // m/s (~290 km/h)
+  readonly maxAccel = 14; // m/s^2, stays strong through the mid range
+  readonly maxBrake = 45; // m/s^2 (~4.5g)
+  readonly coastDecel = 3; // m/s^2 engine braking off the pedals
+  readonly dragCoeff = 0.0006; // extra off-throttle decel per (m/s)^2
   readonly maxReverseSpeed = 8;
-  readonly brakeForce = 30_000;
-  readonly brakeAssist = 0.95;
-  readonly tractionAssist = 0.92;
 
-  // Arcade-friendly combined tire forces
-  readonly frictionCoupling = 0.18;
-
-  // Aerodynamics
-  readonly dragArea = 1.1;
-  readonly downforceArea = 4.2;
-  readonly aeroBalanceFront = 0.45;
-  readonly rollingCoeff = 0.015;
-
-  // Tires
-  readonly tireGrip = 1.9;
-  readonly tireB = 9; 
-  readonly tireC = 1.5;
-
-  // Keyboard steering: no speed-sensitive steering lock
-  readonly maxSteerAngle = 0.42;
-  readonly steerSpeedRef = 45;
-  readonly steerRampRate = 18;
-  readonly steerReturnRate = 16;
-
-  // Light arcade stabilization
-  readonly yawDamping = 900;
-
-  // Responsive pedals
-  readonly throttleRampRate = 6;
-  readonly brakeRampRate = 12;
-  readonly releaseRampRate = 7;
-
-  readonly topSpeed: number;
+  readonly maxSteerAngle = 0.5; // rad at the wheels
+  readonly steerRate = 15; // input units/s, ~0.07s to full lock
+  // Caps cornering: above this the car understeers instead of spinning,
+  // so the NN is forced to brake for corners and can't lose control.
+  // F1-style: downforce means cornering grip grows with speed (v^2).
+  readonly baseLateralAccel = 25; // m/s^2 at low speed (~2.5g)
+  readonly downforceLateral = 0.004; // extra m/s^2 per (m/s)^2 (~5g at topSpeed)
 
   constructor(
     x: number,
@@ -79,7 +49,6 @@ export class Car {
     this.y = y;
     this.width = width;
     this.length = length;
-    this.topSpeed = this.solveTopSpeed();
   }
 
   reset(x: number, y: number, angle = -Math.PI / 2): void {
@@ -89,233 +58,100 @@ export class Car {
     this.stop();
     this.throttle = 0;
     this.steer = 0;
-    this.appliedThrottle = 0;
     this.appliedSteer = 0;
   }
 
   stop(): void {
-    this.vx = 0;
-    this.vy = 0;
-    this.yawRate = 0;
-    this.loadAccel = 0;
+    this.v = 0;
   }
 
   get speed(): number {
-    return this.vx;
+    return this.v;
   }
 
   get speedKmh(): number {
-    return this.vx * 3.6;
+    return this.v * 3.6;
   }
 
+  /** Speed in 0..1, handy as an NN input. */
+  get speedNormalized(): number {
+    return this.v / this.topSpeed;
+  }
+
+  /** Kept for API compatibility; this model has no slip. */
   get slipAngle(): number {
-    return Math.atan2(this.vy, Math.max(Math.abs(this.vx), 0.5));
+    return 0;
   }
 
   update(deltaSeconds: number): void {
     const dt = clamp(deltaSeconds, 0, 0.1);
     if (dt === 0) return;
 
-    // Smooth pedal response
-    const requested = clamp(this.throttle, -1, 1);
-    const braking =
-      (requested < 0 && this.vx > 0) || (requested > 0 && this.vx < 0);
-
-    const pedalRate =
-      requested === 0
-        ? this.releaseRampRate
-        : braking
-          ? this.brakeRampRate
-          : this.throttleRampRate;
-
-    this.appliedThrottle = this.moveTowards(
-      this.appliedThrottle,
-      requested,
-      pedalRate * dt,
-    );
-
-    // Fast, responsive keyboard steering
+    const grip = clamp(this.surfaceGrip, 0.1, 1);
+    const throttle = clamp(this.throttle, -1, 1);
     const steerTarget = clamp(this.steer, -1, 1);
-    const steerRate =
-      steerTarget === 0 ? this.steerReturnRate : this.steerRampRate;
 
     this.appliedSteer = this.moveTowards(
       this.appliedSteer,
       steerTarget,
-      steerRate * dt,
+      this.steerRate * dt,
     );
 
-    const h = dt / SUBSTEPS;
-    for (let i = 0; i < SUBSTEPS; i++) {
-      this.step(h);
-    }
-  }
+    // Longitudinal
+    const vMax = this.topSpeed * grip;
+    const prevV = this.v;
+    let a = 0;
 
-  private step(h: number): void {
-    const a = this.cgToFront;
-    const b = this.cgToRear;
-    const wheelbase = a + b;
-    const weight = this.mass * GRAVITY;
-
-    const u = this.vx;
-    const v = this.vy;
-    const r = this.yawRate;
-    const input = this.appliedThrottle;
-    const motion = clamp(u / 0.5, -1, 1);
-
-    // Constant steering angle at every speed
-    const delta = this.appliedSteer * this.maxSteerAngle;
-
-    // Engine and brakes
-    let drive = 0;
-    let brake = 0;
-
-    if (input > 0) {
-      if (u < -0.5) {
-        brake = input * this.brakeForce;
-      } else {
-        const engine = Math.min(
-          this.maxEngineForce,
-          this.enginePower / Math.max(u, 1),
-        );
-        drive = input * engine;
-      }
-    } else if (input < 0) {
-      if (u > 0.5) {
-        brake = -input * this.brakeForce;
-      } else if (u > -this.maxReverseSpeed) {
-        drive = input * this.reverseForce;
-      }
+    if (throttle > 0 && prevV >= 0) {
+      a = throttle * this.maxAccel * Math.max(0, 1 - (prevV / vMax) ** 2);
+    } else if (throttle < 0 && prevV <= 0 && this.allowReverse) {
+      a =
+        throttle *
+        this.maxAccel *
+        Math.max(0, 1 + prevV / this.maxReverseSpeed);
+    } else if (throttle !== 0) {
+      // Pedal opposes current motion: brake
+      a = -Math.sign(prevV) * this.maxBrake * Math.abs(throttle);
     }
 
-    // Weight transfer and aerodynamic downforce
-    const transfer = (this.mass * this.loadAccel * this.cgHeight) / wheelbase;
+    a -=
+      Math.sign(prevV) *
+      (this.coastDecel + this.dragCoeff * prevV * prevV) *
+      (1 - Math.abs(throttle));
 
-    const downforce = 0.5 * AIR_DENSITY * this.downforceArea * u * u;
-
-    const fzF = Math.max(
-      0.05 * weight,
-      (weight * b) / wheelbase - transfer + downforce * this.aeroBalanceFront,
-    );
-
-    const fzR = Math.max(
-      0.05 * weight,
-      (weight * a) / wheelbase +
-        transfer +
-        downforce * (1 - this.aeroBalanceFront),
-    );
-
-    const mu = Math.max(0.1, this.tireGrip * this.surfaceGrip);
-    const loadTotal = fzF + fzR;
-
-    // Forgiving ABS-style braking and traction control
-    const brakeApplied = Math.min(brake, this.brakeAssist * mu * loadTotal);
-
-    const frontShare = fzF / loadTotal;
-    const driveCap = this.tractionAssist * mu * fzR;
-    const driveApplied = clamp(drive, -driveCap, driveCap);
-
-    const fxF = clamp(-motion * brakeApplied * frontShare, -mu * fzF, mu * fzF);
-
-    const fxR = clamp(
-      driveApplied - motion * brakeApplied * (1 - frontShare),
-      -mu * fzR,
-      mu * fzR,
-    );
-
-    // Tire slip angles
-    const dir = u >= 0 ? 1 : -1;
-    const ref = Math.max(Math.abs(u), 0.5);
-
-    const alphaF = Math.atan2(v + a * r, ref) - delta * dir;
-
-    const alphaR = Math.atan2(v - b * r, ref);
-
-    const fyF = this.lateralForce(alphaF, fzF, fxF, mu);
-    const fyR = this.lateralForce(alphaR, fzR, fxR, mu);
-
-    // Body forces
-    const cd = Math.cos(delta);
-    const sd = Math.sin(delta);
-
-    const aero = 0.5 * AIR_DENSITY * this.dragArea * u * Math.abs(u);
-
-    const rolling = this.rollingCoeff * weight * motion;
-
-    const fxBody = fxR + fxF * cd - fyF * sd - aero - rolling;
-
-    const fyBody = fyR + fyF * cd + fxF * sd;
-
-    const moment = a * (fyF * cd + fxF * sd) - b * fyR - this.yawDamping * r;
-
-    const ax = fxBody / this.mass;
-
-    this.vx += (ax + v * r) * h;
-    this.vy += (fyBody / this.mass - u * r) * h;
-    this.yawRate += (moment / this.inertia) * h;
-
-    this.loadAccel += (ax - this.loadAccel) * Math.min(1, h * 8);
-
-    // Smooth low-speed behavior
-    const blend = clamp((Math.abs(this.vx) - 1.0) / 2.0, 0, 1);
-
-    const kinematicYaw = (this.vx / wheelbase) * Math.tan(delta);
-
-    this.yawRate = blend * this.yawRate + (1 - blend) * kinematicYaw;
-
-    this.vy *= blend;
-
-    // Integrate world position
-    const cosine = Math.cos(this.angle);
-    const sine = Math.sin(this.angle);
-
-    const worldVx = this.vx * cosine - this.vy * sine;
-    const worldVy = this.vx * sine + this.vy * cosine;
-
-    this.x += worldVx * PIXELS_PER_METER * h;
-    this.y += worldVy * PIXELS_PER_METER * h;
-    this.angle += this.yawRate * h;
-  }
-
-  private lateralForce(
-    alpha: number,
-    fz: number,
-    fx: number,
-    mu: number,
-  ): number {
-    const peak = Math.max(mu * fz, 1);
-
-    // Arcade tuning: braking only moderately reduces cornering grip
-    const circle = Math.sqrt(
-      Math.max(0.12, 1 - this.frictionCoupling * (fx / peak) ** 2),
-    );
-
-    return (
-      -peak * circle * Math.sin(this.tireC * Math.atan(this.tireB * alpha))
-    );
-  }
-
-  private solveTopSpeed(): number {
-    let lo = 1;
-    let hi = 200;
-
-    for (let i = 0; i < 40; i++) {
-      const mid = (lo + hi) / 2;
-
-      const thrust = Math.min(this.maxEngineForce, this.enginePower / mid);
-
-      const resist =
-        0.5 * AIR_DENSITY * this.dragArea * mid * mid +
-        this.rollingCoeff * this.mass * GRAVITY;
-
-      if (thrust > resist) {
-        lo = mid;
-      } else {
-        hi = mid;
-      }
+    // Bleed off excess speed on low-grip surfaces
+    if (Math.abs(prevV) > vMax) {
+      a -= Math.sign(prevV) * (Math.abs(prevV) - vMax) * 3;
     }
 
-    return lo;
+    this.v += a * dt;
+
+    // Braking/coasting never pushes the car through zero into reverse
+    if (prevV > 0 && this.v < 0 && !(throttle < 0 && this.allowReverse)) {
+      this.v = 0;
+    }
+    if (prevV < 0 && this.v > 0 && throttle <= 0) {
+      this.v = 0;
+    }
+    if (!this.allowReverse) this.v = Math.max(0, this.v);
+
+    // Lateral: bicycle model with a speed-dependent steering limit
+    const speedAbs = Math.abs(this.v);
+    const latAccel =
+      (this.baseLateralAccel + this.downforceLateral * speedAbs * speedAbs) *
+      grip;
+    const limit = Math.atan(
+      (this.wheelbase * latAccel) / Math.max(speedAbs * speedAbs, 1e-3),
+    );
+    const delta = clamp(this.appliedSteer * this.maxSteerAngle, -limit, limit);
+    const yawRate = (this.v / this.wheelbase) * Math.tan(delta);
+
+    // Integrate (midpoint heading)
+    const dAngle = yawRate * dt;
+    const mid = this.angle + dAngle / 2;
+    this.x += this.v * Math.cos(mid) * PIXELS_PER_METER * dt;
+    this.y += this.v * Math.sin(mid) * PIXELS_PER_METER * dt;
+    this.angle += dAngle;
   }
 
   private moveTowards(
